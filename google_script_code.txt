@@ -1,0 +1,305 @@
+const EMPLOYEE_SHEET = "Employees";
+const ATTENDANCE_SHEET = "Attendance";
+const MOVEMENT_SHEET = "Movement Log";
+const AFTER_OFFICE_SHEET = "After Office Scans";
+
+const TIMEZONE = "Asia/Kolkata";
+const OFFICE_START_HOUR = 9;
+const OFFICE_END_HOUR = 17;
+
+// Run this function once manually from Apps Script.
+function setupSheets() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  createSheet(ss, EMPLOYEE_SHEET, ["UID", "Name"]);
+
+  createSheet(ss, ATTENDANCE_SHEET, [
+    "Date", "Time", "UID", "Name",
+    "First Entry", "Last Exit", "Office Hours",
+    "Outside Trips", "Status"
+  ]);
+
+  createSheet(ss, MOVEMENT_SHEET, [
+    "Timestamp", "UID", "Name",
+    "Action", "Trip Count", "Office Hours"
+  ]);
+
+  createSheet(ss, AFTER_OFFICE_SHEET, [
+    "Date", "Time", "UID", "Name"
+  ]);
+
+  SpreadsheetApp.flush();
+}
+
+function createSheet(ss, sheetName, headers) {
+  let sheet = ss.getSheetByName(sheetName);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  }
+}
+
+function doGet(e) {
+  try {
+    const uid = String(e.parameter.uid || "").trim().toUpperCase();
+
+    if (!uid) {
+      return ContentService.createTextOutput("ERROR: Missing UID");
+    }
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+
+    try {
+      const result = processCard(uid);
+      return ContentService.createTextOutput(result);
+    } finally {
+      lock.releaseLock();
+    }
+
+  } catch (error) {
+    return ContentService.createTextOutput("ERROR: " + error.message);
+  }
+}
+
+function processCard(uid) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const employeeSheet = ss.getSheetByName(EMPLOYEE_SHEET);
+  const attendanceSheet = ss.getSheetByName(ATTENDANCE_SHEET);
+  const movementSheet = ss.getSheetByName(MOVEMENT_SHEET);
+  const afterSheet = ss.getSheetByName(AFTER_OFFICE_SHEET);
+
+  if (!employeeSheet || !attendanceSheet ||
+      !movementSheet || !afterSheet) {
+    return "ERROR: Run setupSheets first";
+  }
+
+  const now = new Date();
+
+  const dateText = Utilities.formatDate(
+    now, TIMEZONE, "dd/MM/yyyy"
+  );
+
+  const timeText = Utilities.formatDate(
+    now, TIMEZONE, "h:mm a"
+  );
+
+  const currentMinutes =
+    Number(Utilities.formatDate(now, TIMEZONE, "H")) * 60 +
+    Number(Utilities.formatDate(now, TIMEZONE, "m"));
+
+  // Find employee name.
+  const employeeData = employeeSheet.getDataRange().getValues();
+  let employeeName = "Unknown";
+
+  for (let i = 1; i < employeeData.length; i++) {
+    const sheetUID = String(employeeData[i][0])
+      .trim().toUpperCase();
+
+    if (sheetUID === uid) {
+      employeeName = String(employeeData[i][1]).trim();
+      break;
+    }
+  }
+
+  // After 5 PM: save only in the separate sheet.
+  if (currentMinutes > OFFICE_END_HOUR * 60) {
+    afterSheet.appendRow([
+      dateText, timeText, uid, employeeName
+    ]);
+
+    return [
+      "TYPE: AFTER",
+      "Officer: " + employeeName,
+      "Time: " + timeText,
+      "Message: OFFICE TIMING OVER",
+      "Saved: After Office Scans"
+    ].join("\n");
+  }
+
+  if (employeeName === "Unknown") {
+    return "ERROR: Unregistered Card";
+  }
+
+  // Read today's movement records for this employee.
+  const movementData = movementSheet.getDataRange().getValues();
+
+  let lastAction = "OUT";
+  let firstEntry = "";
+  let lastExit = "";
+  let tripCount = 0;
+  let totalMinutes = 0;
+  let openEntry = null;
+
+  for (let i = 1; i < movementData.length; i++) {
+    const timestamp = movementData[i][0];
+    const rowUID = String(movementData[i][1])
+      .trim().toUpperCase();
+
+    if (!(timestamp instanceof Date) || rowUID !== uid) {
+      continue;
+    }
+
+    const rowDate = Utilities.formatDate(
+      timestamp, TIMEZONE, "dd/MM/yyyy"
+    );
+
+    if (rowDate !== dateText) {
+      continue;
+    }
+
+    const action = String(movementData[i][3]).toUpperCase();
+
+    if (action === "IN") {
+      if (!firstEntry) {
+        firstEntry = Utilities.formatDate(
+          timestamp, TIMEZONE, "h:mm a"
+        );
+      }
+
+      openEntry = timestamp;
+      lastAction = "IN";
+
+    } else if (action === "OUT") {
+      if (openEntry) {
+        totalMinutes += officeTimeBetween(openEntry, timestamp);
+        openEntry = null;
+      }
+
+      lastExit = Utilities.formatDate(
+        timestamp, TIMEZONE, "h:mm a"
+      );
+
+      tripCount++;
+      lastAction = "OUT";
+    }
+  }
+
+  // Alternate between IN and OUT.
+  const action = lastAction === "IN" ? "OUT" : "IN";
+
+  if (action === "IN") {
+    if (!firstEntry) {
+      firstEntry = timeText;
+    }
+
+    openEntry = now;
+
+  } else {
+    if (openEntry) {
+      totalMinutes += officeTimeBetween(openEntry, now);
+      openEntry = null;
+    }
+
+    lastExit = timeText;
+    tripCount++;
+  }
+
+  // Include current open IN time, but never beyond 5 PM.
+  let displayMinutes = totalMinutes;
+
+  if (openEntry) {
+    displayMinutes += officeTimeBetween(openEntry, now);
+  }
+
+  const hours = Math.floor(displayMinutes / 60);
+  const minutes = displayMinutes % 60;
+  const officeHours = hours + "h " + minutes + "m";
+
+  // Add movement record.
+  movementSheet.appendRow([
+    now, uid, employeeName,
+    action, tripCount, officeHours
+  ]);
+
+  // Find today's attendance row.
+  let attendanceRow = -1;
+  const attendanceData = attendanceSheet.getDataRange().getValues();
+
+  for (let i = 1; i < attendanceData.length; i++) {
+    const rowDate = String(attendanceData[i][0]);
+    const rowUID = String(attendanceData[i][2])
+      .trim().toUpperCase();
+
+    const formattedRowDate =
+      attendanceData[i][0] instanceof Date
+        ? Utilities.formatDate(attendanceData[i][0], TIMEZONE, "dd/MM/yyyy")
+        : rowDate;
+
+    if (formattedRowDate === dateText && rowUID === uid) {
+      attendanceRow = i + 1;
+      break;
+    }
+  }
+
+  const attendanceValues = [[
+    dateText,
+    timeText,
+    uid,
+    employeeName,
+    firstEntry,
+    lastExit,
+    officeHours,
+    tripCount,
+    action
+  ]];
+
+  if (attendanceRow === -1) {
+    attendanceSheet.appendRow(attendanceValues[0]);
+  } else {
+    attendanceSheet.getRange(attendanceRow, 1, 1, 9)
+      .setValues(attendanceValues);
+  }
+
+  return [
+    "TYPE: NORMAL",
+    "Officer: " + employeeName,
+    "Action: " + action,
+    "Time: " + timeText,
+    "Outside Trips: " + tripCount,
+    "Office Hours: " + officeHours
+  ].join("\n");
+}
+
+// Calculate only the time overlapping with 9 AM to 5 PM.
+function officeTimeBetween(start, end) {
+  const startDate = new Date(start);
+  const endDate = new Date(end);
+
+  if (endDate <= startDate) {
+    return 0;
+  }
+
+  let total = 0;
+  const day = new Date(startDate);
+  day.setHours(0, 0, 0, 0);
+
+  while (day <= endDate) {
+    const officeStart = new Date(day);
+    officeStart.setHours(OFFICE_START_HOUR, 0, 0, 0);
+
+    const officeEnd = new Date(day);
+    officeEnd.setHours(OFFICE_END_HOUR, 0, 0, 0);
+
+    const overlapStart = new Date(
+      Math.max(startDate.getTime(), officeStart.getTime())
+    );
+
+    const overlapEnd = new Date(
+      Math.min(endDate.getTime(), officeEnd.getTime())
+    );
+
+    if (overlapEnd > overlapStart) {
+      total += (overlapEnd - overlapStart) / 60000;
+    }
+
+    day.setDate(day.getDate() + 1);
+  }
+
+  return Math.floor(total);
+}
